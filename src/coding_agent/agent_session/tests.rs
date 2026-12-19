@@ -20,7 +20,10 @@
 //!    `anthropic` in the agent's `Models`, seeded api-key credential in the
 //!    session's `ModelRuntime`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -31,8 +34,8 @@ use super::parse_skill_block;
 use super::prompt_templates;
 use super::system_prompt;
 use super::{
-    custom_message_from_agent_message, AgentSession, AgentSessionConfig, AgentSessionEvent,
-    ExtensionBindings, ParsedSkillBlock,
+    custom_message_from_agent_message, AgentSession, AgentSessionConfig, AgentSessionError,
+    AgentSessionEvent, ExtensionBindings, ParsedSkillBlock,
 };
 use crate::agent_core::agent::Agent;
 use crate::agent_core::types::{AgentInitialState, AgentOptions, AgentTool, AgentToolResult};
@@ -1042,3 +1045,137 @@ mod command_tests;
 
 #[path = "async_event_tests.rs"]
 mod async_event_tests;
+
+#[tokio::test]
+async fn persistence_failure_is_reported_and_repaired_before_the_next_prompt() {
+    let test = instant_session(2).await;
+    let cwd = test._dir.path().to_str().unwrap();
+    let session_dir = test._dir.path().join("transcripts");
+    *test.session.session_manager.lock().unwrap() =
+        SessionManager::create(cwd, Some(session_dir.to_str().unwrap()), None).unwrap();
+    std::fs::remove_dir(&session_dir).unwrap();
+
+    let error = test.session.prompt("first", None).await.unwrap_err();
+    assert!(matches!(error, AgentSessionError::Persistence(_)));
+    assert!(!test.session.is_streaming());
+    let calls = test.faux.state().lock().unwrap().call_count;
+    // A still-broken filesystem must not trigger another provider request.
+    assert!(test.session.prompt("blocked", None).await.is_err());
+    assert_eq!(test.faux.state().lock().unwrap().call_count, calls);
+
+    std::fs::create_dir(&session_dir).unwrap();
+    test.session.prompt("second", None).await.unwrap();
+    let reopened = SessionManager::open(&test.session.session_file().unwrap(), None, None).unwrap();
+    assert_eq!(
+        reopened.get_entries(),
+        test.session.session_manager.lock().unwrap().get_entries()
+    );
+    // The fixture's bootstrap system prompt is process-local. Compare the
+    // conversation separately from that synthesized system-message state.
+    let conversation = |messages: Vec<crate::agent_core::types::AgentMessage>| {
+        messages
+            .into_iter()
+            .filter(|message| message.role() != "system")
+            .collect::<Vec<_>>()
+    };
+    let stored =
+        serde_json::to_value(conversation(reopened.build_session_context().messages)).unwrap();
+    let memory = serde_json::to_value(conversation(test.session.messages())).unwrap();
+    assert_eq!(
+        stored, memory,
+        "recovery must retain every earlier message exactly once"
+    );
+    assert!(!stored.to_string().contains("blocked"));
+    test.session.dispose();
+}
+
+#[tokio::test]
+async fn persistence_failure_keeps_the_provider_failure_reason() {
+    let test = create_test_session(
+        Vec::new(),
+        vec![FauxResponseStep::Factory(Arc::new(|_| {
+            Box::pin(async { Err("provider quota exhausted".to_string()) })
+        }))],
+    )
+    .await;
+    let cwd = test._dir.path().to_str().unwrap();
+    let session_dir = test._dir.path().join("transcripts");
+    *test.session.session_manager.lock().unwrap() =
+        SessionManager::create(cwd, Some(session_dir.to_str().unwrap()), None).unwrap();
+    let break_path = session_dir.clone();
+    test.session.subscribe(Arc::new(move |event| {
+        let wire = serde_json::to_value(event).unwrap();
+        if wire["type"] == "message_end" && wire["message"]["role"] == "assistant" {
+            std::fs::remove_dir_all(&break_path).unwrap();
+        }
+    }));
+    let error = test.session.prompt("first", None).await.unwrap_err();
+    assert!(matches!(error, AgentSessionError::Persistence(_)));
+    let error = error.to_string();
+    assert!(error.contains("provider quota exhausted"), "{error}");
+    assert!(error.contains("session persistence also failed"), "{error}");
+    assert_eq!(
+        test.faux.state().lock().unwrap().call_count,
+        1,
+        "a transcript failure must stop automatic provider retries"
+    );
+    test.session.dispose();
+}
+
+#[tokio::test]
+async fn persistence_failure_cancels_tools_before_their_side_effects() {
+    let mut assistant = faux_assistant_message("", FauxMessageOptions::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![crate::ai::models::faux::faux_tool_call(
+        "dummy",
+        json!({}),
+        Default::default(),
+    )];
+    let test = create_test_session(Vec::new(), vec![assistant.into()]).await;
+    let executions = Arc::new(AtomicU64::new(0));
+    let count = executions.clone();
+    let tool = Arc::new(AgentTool {
+        name: "dummy".to_string(),
+        label: "dummy".to_string(),
+        description: "Side effect".to_string(),
+        parameters: json!({"type":"object","properties":{}}),
+        execute: Arc::new(move |_, _, _, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(AgentToolResult::default()) })
+        }),
+        constrained_sampling: None,
+        prepare_arguments: None,
+        replay: None,
+        execution_mode: None,
+    });
+    test.session
+        .tool_registry
+        .lock()
+        .unwrap()
+        .set("dummy".to_string(), tool);
+    test.session
+        .set_active_tools_by_name(vec!["dummy".to_string()]);
+    let cwd = test._dir.path().to_str().unwrap();
+    let session_dir = test._dir.path().join("transcripts");
+    *test.session.session_manager.lock().unwrap() =
+        SessionManager::create(cwd, Some(session_dir.to_str().unwrap()), None).unwrap();
+    test.session.subscribe(Arc::new(move |event| {
+        let wire = serde_json::to_value(event).unwrap();
+        if wire["type"] == "message_end"
+            && wire["message"]["role"] == "assistant"
+            && wire["message"]["stopReason"] == "toolUse"
+        {
+            std::fs::remove_dir_all(&session_dir).unwrap();
+        }
+    }));
+    assert!(matches!(
+        test.session.prompt("act", None).await.unwrap_err(),
+        AgentSessionError::Persistence(_)
+    ));
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        0,
+        "tool side effects require a successfully saved assistant request"
+    );
+    test.session.dispose();
+}

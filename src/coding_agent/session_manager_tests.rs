@@ -37,6 +37,7 @@ use super::{
     NewSessionOptions, SessionEntry, SessionHeader, SessionManager, SessionManagerError,
 };
 use crate::agent_core::types::AgentMessage;
+
 use crate::ai::types::content::TextContent;
 use crate::ai::types::message::{
     AssistantBlock, AssistantMessage, StringOrBlocks, SystemMessage, TextOrImageBlock, UserMessage,
@@ -4496,4 +4497,76 @@ fn json_order_legacy_compaction_migration_keeps_unknown_fields_in_place() {
         serde_json::to_string(&entries[1]).unwrap(),
         r#"{"type":"compaction","z":1,"a":2,"id":"00000002","parentId":"00000001","firstKeptEntryId":"00000001"}"#
     );
+}
+
+#[test]
+fn persistence_retry_does_not_overwrite_an_unowned_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut manager = SessionManager::create(cwd, Some(cwd), None).unwrap();
+    let path = manager.get_session_file().unwrap().to_string();
+    std::fs::write(&path, "another session owns this file").unwrap();
+    assert!(manager.append_message(user_msg("unsaved")).is_err());
+    assert!(manager.flush_pending_persistence().is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "another session owns this file"
+    );
+}
+
+#[test]
+fn persistence_retry_repairs_an_interrupted_initial_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut manager = SessionManager::create(cwd, Some(cwd), None).unwrap();
+    let path = manager.get_session_file().unwrap().to_string();
+    // Fail after create_new and a short first write, so retry must repair
+    // the owned partial file instead of failing create_new forever.
+    manager.fail_initial_write_after_bytes = Some(5);
+    assert!(manager.append_message(user_msg("retain me")).is_err());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 5);
+    manager.flush_pending_persistence().unwrap();
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.get_entries(), manager.get_entries());
+    assert!(!manager.persistence_dirty);
+}
+
+#[test]
+fn persistence_retry_retains_failed_appends_and_file_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let mut manager = SessionManager::create(cwd, Some(cwd), None).unwrap();
+    manager.append_message(user_msg("first")).unwrap();
+    let path = manager.get_session_file().unwrap().to_string();
+    let saved = format!("{path}.saved");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(manager.append_message(assistant_msg("second")).is_err());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    // A failed append can also leave a truncated tail: replay must replace
+    // it instead of appending valid JSON after the incomplete record.
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{\"type\":")
+        .unwrap();
+    manager.flush_pending_persistence().unwrap();
+    let reopened = SessionManager::open(&path, None, None).unwrap();
+    assert_eq!(reopened.get_entries(), manager.get_entries());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 }

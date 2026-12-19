@@ -226,6 +226,9 @@ pub enum AgentSessionError {
     Slice(SliceNotImplemented),
     /// The exact upstream error message.
     Upstream(String),
+    /// A transcript write failed; the message may also include a provider
+    /// failure from the same turn.
+    Persistence(String),
 }
 
 impl From<SliceNotImplemented> for AgentSessionError {
@@ -239,6 +242,7 @@ impl std::fmt::Display for AgentSessionError {
         match self {
             AgentSessionError::Slice(slice) => write!(f, "{slice}"),
             AgentSessionError::Upstream(message) => write!(f, "{message}"),
+            AgentSessionError::Persistence(message) => write!(f, "{message}"),
         }
     }
 }
@@ -684,6 +688,9 @@ pub struct AgentSession {
     event_listeners: Arc<Mutex<ListenerList>>,
     next_listener_id: AtomicU64,
     is_agent_run_active: AtomicBool,
+    /// The first failed transcript write during the active run. Event
+    /// listeners cannot return errors, so the prompt boundary reports it.
+    persistence_error: Mutex<Option<String>>,
     /// Session-level idle signal (`_idleWaitPromise`/`_resolveIdleWait` as a
     /// watch channel; `true` = idle settled).
     idle_tx: watch::Sender<bool>,
@@ -846,6 +853,7 @@ impl AgentSession {
             event_listeners: Arc::new(Mutex::new(Vec::new())),
             next_listener_id: AtomicU64::new(0),
             is_agent_run_active: AtomicBool::new(false),
+            persistence_error: Mutex::new(None),
             idle_tx,
             idle_rx,
             steering_messages: Mutex::new(Vec::new()),
@@ -1030,11 +1038,12 @@ impl AgentSession {
         {
             return;
         }
-        let _ = self
+        let result = self
             .session_manager
             .lock()
             .expect("session lock")
             .append_model_change(&model.provider, &model.id);
+        self.record_persistence_result(result);
     }
 
     /// Upstream `_modelForMessage`: the model whose limits apply to
@@ -1767,7 +1776,7 @@ impl AgentSession {
             if message.role() == "custom" {
                 // Persist as CustomMessageEntry
                 if let Some(custom) = custom_message_from_agent_message(message) {
-                    let _ = self
+                    let result = self
                         .session_manager
                         .lock()
                         .expect("session lock")
@@ -1777,17 +1786,19 @@ impl AgentSession {
                             custom.display,
                             custom.details.clone(),
                         );
+                    self.record_persistence_result(result);
                 }
             } else if matches!(
                 message.role(),
                 "system" | "user" | "assistant" | "toolResult"
             ) {
                 // Regular LLM message - persist as SessionMessageEntry
-                let _ = self
+                let result = self
                     .session_manager
                     .lock()
                     .expect("session lock")
                     .append_message(message.clone());
+                self.record_persistence_result(result);
             }
             // Other message types (bashExecution, compactionSummary,
             // branchSummary) are persisted elsewhere
@@ -2526,11 +2537,28 @@ impl AgentSession {
 
     /// Upstream `_runAgentPrompt`.
     async fn run_agent_prompt(&self, messages: Vec<AgentMessage>) -> Result<(), AgentSessionError> {
+        self.session_manager
+            .lock()
+            .expect("session lock")
+            .flush_pending_persistence()
+            .map_err(|error| {
+                AgentSessionError::Persistence(format!("Session persistence failed: {error}"))
+            })?;
         // Compaction before the prompt may have scheduled a retry; the new
         // prompt replaces it (upstream `_failedResponse = undefined`).
         self.agent_run_abort_requested
             .store(false, Ordering::SeqCst);
         self.record_selection();
+        if let Some(error) = self
+            .persistence_error
+            .lock()
+            .expect("persistence lock")
+            .take()
+        {
+            return Err(AgentSessionError::Persistence(format!(
+                "Session persistence failed: {error}"
+            )));
+        }
         // The run records the loadout in the transcript; restored tools that
         // did not register by now are dropped, so a tool that never registers
         // does not stay pending (v1.0.0).
@@ -2546,6 +2574,14 @@ impl AgentSession {
             // (deferred with that seam — see the module notes); without it the
             // post-run loop continues only for retry/compaction/queued work.
             while !self.agent_run_abort_requested.load(Ordering::SeqCst) {
+                if self
+                    .persistence_error
+                    .lock()
+                    .expect("persistence lock")
+                    .is_some()
+                {
+                    break;
+                }
                 if self.handle_post_agent_run().await? {
                     if self.agent_run_abort_requested.load(Ordering::SeqCst) {
                         break;
@@ -2568,9 +2604,46 @@ impl AgentSession {
             .expect("run options lock") = None;
         self.flush_pending_bash_messages();
         self.flush_pending_custom_messages();
+        // Capture before settled observers may submit another prompt.
+        let persistence_error = self
+            .persistence_error
+            .lock()
+            .expect("persistence lock")
+            .take();
+        let provider_error = self.agent.state().error_message.clone();
         self.emit_agent_settled().await;
         // }
-        result.map_err(|error| AgentSessionError::Upstream(error.to_string()))
+        match (result, persistence_error) {
+            (Err(error), Some(persistence)) => Err(AgentSessionError::Persistence(format!(
+                "{error}; session persistence also failed: {persistence}"
+            ))),
+            (Ok(()), Some(persistence)) => {
+                Err(AgentSessionError::Persistence(match provider_error {
+                    Some(error) => {
+                        format!("{error}; session persistence also failed: {persistence}")
+                    }
+                    None => format!("Session persistence failed: {persistence}"),
+                }))
+            }
+            (result, None) => {
+                result.map_err(|error| AgentSessionError::Upstream(error.to_string()))
+            }
+        }
+    }
+
+    fn record_persistence_result<T>(
+        &self,
+        result: Result<T, crate::coding_agent::session_manager::SessionManagerError>,
+    ) {
+        if let Err(error) = result {
+            self.persistence_error
+                .lock()
+                .expect("persistence lock")
+                .get_or_insert_with(|| error.to_string());
+            // Cancelling is synchronous and does not wait on the event sink.
+            // Do not execute more tools against a transcript we cannot save.
+            self.agent.abort();
+        }
     }
 
     /// Upstream `_handlePostAgentRun`: `Ok(true)` means the post-run loop
@@ -3173,7 +3246,7 @@ impl AgentSession {
     /// Upstream `_appendCustomMessage`.
     fn append_custom_message(&self, app_message: AgentMessage) {
         if let Some(custom) = custom_message_from_agent_message(&app_message) {
-            let _ = self
+            let result = self
                 .session_manager
                 .lock()
                 .expect("session lock")
@@ -3183,6 +3256,7 @@ impl AgentSession {
                     custom.display,
                     custom.details.clone(),
                 );
+            self.record_persistence_result(result);
         }
         self.refresh_finalized_context();
         self.emit(AgentSessionEvent::MessageStart {
@@ -5179,11 +5253,12 @@ impl AgentSession {
         for bash_message in pending {
             let message = AgentMessage::Custom(bash_execution_agent_message(&bash_message));
             // Save to session (the finalized context is rebuilt once below).
-            let _ = self
+            let result = self
                 .session_manager
                 .lock()
                 .expect("session lock")
                 .append_message(message);
+            self.record_persistence_result(result);
         }
         self.refresh_finalized_context();
     }

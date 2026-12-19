@@ -609,6 +609,7 @@ async fn run_stream_task(
         compat.supports_openai_grammar_tools,
     );
     let processor_options = ResponsesStreamOptions {
+        callbacks: options.stream.callbacks.clone(),
         grammar_tool_input_properties: grammar_result.clone().unwrap_or_default(),
         ..Default::default()
     };

@@ -261,6 +261,64 @@ async fn callbacks_simple_stream_matches_actual_upstream_lifecycle_oracle() {
 }
 
 #[tokio::test]
+async fn callbacks_observe_nested_stream_errors_before_normalization() {
+    // Clients must be able to classify a nested provider error before the
+    // Responses processor replaces it with its generic fallback message.
+    const NESTED_ERROR: &[u8] = concat!(
+        r#"data: {"type":"error","error":{"code":"subscription_limit","message":"private detail"}}"#,
+        "\n\n"
+    )
+    .as_bytes();
+    const FAILED_RESPONSE: &[u8] = concat!(
+        r#"data: {"type":"response.failed","response":{"error":{"code":"subscription_limit","message":"private detail"}}}"#,
+        "\n\n"
+    )
+    .as_bytes();
+    for body in [NESTED_ERROR, FAILED_RESPONSE] {
+        for simple in [false, true] {
+            let server = MockServer::start().await;
+            mount(&server, body).await;
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&observed);
+            let mut options = StreamOptions {
+                max_retries: Some(0),
+                ..Default::default()
+            };
+            options.callbacks.on_provider_stream_event = Some(Arc::new(move |event, model| {
+                assert_eq!(model.id, "gpt-5.4");
+                seen.lock().unwrap().push(event.clone());
+                Box::pin(async move {
+                    let error = event.get("error").unwrap_or(&event["response"]["error"]);
+                    assert_eq!(error["code"], "subscription_limit");
+                    anyhow::bail!("Account limit reached; check provider settings")
+                })
+            }));
+            let receiver = if simple {
+                OpenAiResponses.stream_simple(
+                    &config(&server),
+                    &model(),
+                    &context(),
+                    &SimpleStreamOptions {
+                        stream: options,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                OpenAiResponses.stream(&config(&server), &model(), &context(), &options)
+            };
+            let events = collect(receiver).await;
+            assert_eq!(types(&events), ["start", "error"]);
+            assert_eq!(observed.lock().unwrap().len(), 1);
+            assert_eq!(
+                terminal(&events).error_message.as_deref(),
+                Some("Account limit reached; check provider settings")
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn callbacks_payload_is_awaited_before_send_even_when_cancelled() {
     let server = MockServer::start().await;
     mount(&server, COMPLETED_SSE).await;

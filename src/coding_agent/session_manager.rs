@@ -2170,6 +2170,9 @@ pub struct SessionManager {
     cwd: String,
     persist: bool,
     flushed: bool,
+    persistence_dirty: bool,
+    #[cfg(test)]
+    fail_initial_write_after_bytes: Option<usize>,
     file_entries: Vec<FileEntry>,
     by_id: OrderedMap<usize>,
     labels_by_id: OrderedMap<String>,
@@ -2193,6 +2196,9 @@ impl SessionManager {
             cwd: resolve_path_auto_base(cwd)?,
             persist,
             flushed: false,
+            persistence_dirty: false,
+            #[cfg(test)]
+            fail_initial_write_after_bytes: None,
             file_entries: Vec::new(),
             by_id: OrderedMap::default(),
             labels_by_id: OrderedMap::default(),
@@ -2286,6 +2292,7 @@ impl SessionManager {
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;
         self.flushed = false;
+        self.persistence_dirty = false;
 
         if self.persist {
             let file_timestamp = timestamp.replace([':', '.'], "-");
@@ -2302,6 +2309,7 @@ impl SessionManager {
         entries: Vec<FileEntry>,
         options: Option<&NewSessionOptions>,
     ) -> Result<(), SessionManagerError> {
+        self.persistence_dirty = false;
         let header_index = entries.iter().position(FileEntry::is_typed_session);
         if let Some(header_index) = header_index {
             self.session_id = match &entries[header_index] {
@@ -2429,6 +2437,9 @@ impl SessionManager {
         let Some(session_file) = &self.session_file else {
             return Ok(());
         };
+        if self.persistence_dirty && self.flushed {
+            return self.flush_pending_persistence();
+        }
         let last_position = self.file_entries.len() - 1;
         let line = self.serialize_entry_at(last_position);
 
@@ -2440,14 +2451,73 @@ impl SessionManager {
                 .write(true)
                 .create_new(true)
                 .open(session_file)?;
+            // Once this manager owns the file, a partial first write must be
+            // repaired as a whole transcript, never retried with create_new.
+            self.flushed = true;
+            #[cfg(test)]
+            if let Some(limit) = self.fail_initial_write_after_bytes.take() {
+                let header = self.serialize_entry_at(0);
+                file.write_all(&header.as_bytes()[..limit.min(header.len())])?;
+                return Err(std::io::Error::other("injected initial session write failure").into());
+            }
             for position in 0..self.file_entries.len() {
                 file.write_all(self.serialize_entry_at(position).as_bytes())?;
             }
-            self.flushed = true;
         } else {
             append_file_text(session_file, &line)?;
         }
         Ok(())
+    }
+
+    /// Retry a failed write before allowing another turn. A failed append may
+    /// have written only part of a line, so replace the entire transcript
+    /// atomically instead of appending past the damaged tail.
+    pub fn flush_pending_persistence(&mut self) -> Result<(), SessionManagerError> {
+        if !self.persistence_dirty {
+            return Ok(());
+        }
+        if !self.flushed {
+            // We never created the file: retain create_new's collision check
+            // rather than overwriting a transcript owned by someone else.
+            let result = self.persist_entry();
+            self.persistence_dirty = result.is_err();
+            return result;
+        }
+        let Some(session_file) = &self.session_file else {
+            return Ok(());
+        };
+        let temporary = format!("{session_file}.{}.tmp", mint_entry_id());
+        let permissions = match std::fs::metadata(session_file) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        let result = (|| -> Result<(), SessionManagerError> {
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
+            }
+            for position in 0..self.file_entries.len() {
+                file.write_all(self.serialize_entry_at(position).as_bytes())?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&temporary, session_file)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        } else {
+            self.persistence_dirty = false;
+            self.flushed = true;
+        }
+        result
     }
 
     fn append_entry(&mut self, entry: SessionEntry) -> Result<String, SessionManagerError> {
@@ -2457,7 +2527,10 @@ impl SessionManager {
             self.by_id.insert(id.clone(), self.file_entries.len() - 1);
             self.leaf_id = Some(id.clone());
         }
-        self.persist_entry()?;
+        if let Err(error) = self.persist_entry() {
+            self.persistence_dirty = true;
+            return Err(error);
+        }
         Ok(id.unwrap_or_default())
     }
 
